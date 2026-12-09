@@ -1,0 +1,25 @@
+# Gitignored WBS & Implementation tracking docs
+implementaion.md
+wbs.md
+
+# Environment & Python
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Local vector store & persisted graph/data
+.chroma/
+chroma_db/
+data/
+*.db
+*.sqlite3
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
