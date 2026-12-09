@@ -9,6 +9,9 @@ from quizgen.gemini_client import GeminiClient
 from quizgen.graph import KnowledgeGraphBuilder, extract_graph_from_chunks, validate_graph
 from quizgen.indexing import VectorStore
 from quizgen.ingestion import extract_from_bytes, preprocess_document
+from quizgen.models import Difficulty, QuestionType, Quiz
+from quizgen.quiz import generate_quiz, score_quiz, validate_quiz
+from quizgen.retrieval import GraphRAGRetriever
 
 
 def init_session_state() -> None:
@@ -185,10 +188,124 @@ def main() -> None:
                 st.dataframe(edge_rows, use_container_width=True)
     elif page == "3. Quiz":
         st.subheader("Quiz Generation & Interface")
-        st.info("GraphRAG retrieval, Gemini quiz generation, and interactive quiz UI will be wired in Steps 6–8.")
+        with st.expander("Generate New Quiz", expanded=st.session_state["current_quiz"] is None):
+            topic = st.text_input(
+                "Topic or Focus Query",
+                placeholder="e.g., Core architecture and retrieval mechanisms",
+            )
+            c1, c2, c3 = st.columns(3)
+            num_questions = c1.number_input("Questions", min_value=1, max_value=20, value=5)
+            difficulty_label = c2.selectbox("Difficulty", ["easy", "medium", "hard"], index=1)
+            qtype_label = c3.selectbox("Question Type", ["mcq", "true_false"], index=0)
+
+            r1, r2 = st.columns(2)
+            top_k = r1.slider("Vector Top-K Chunks", min_value=1, max_value=10, value=settings.default_top_k)
+            max_hops = r2.slider("Graph Traversal Hops", min_value=0, max_value=3, value=settings.default_graph_hops)
+
+            if st.button("Generate Quiz via GraphRAG", disabled=not topic.strip()):
+                try:
+                    runtime_settings = get_settings(st.session_state.get("api_key"))
+                    client = GeminiClient(
+                        api_key=runtime_settings.gemini_api_key,
+                        model=runtime_settings.gemini_model,
+                        embedding_model=runtime_settings.gemini_embedding_model,
+                    )
+                    store = VectorStore(persist_dir=runtime_settings.chroma_persist_dir)
+                    builder = st.session_state.get("graph_builder")
+                    if builder is None:
+                        builder = KnowledgeGraphBuilder.load(runtime_settings.graph_persist_path)
+
+                    retriever = GraphRAGRetriever(vector_store=store, graph=builder.graph)
+                    ctx = retriever.retrieve(
+                        query=topic.strip(),
+                        llm_client=client,
+                        top_k=int(top_k),
+                        max_hops=int(max_hops),
+                    )
+                    raw_quiz = generate_quiz(
+                        context=ctx,
+                        llm_client=client,
+                        topic=topic.strip(),
+                        num_questions=int(num_questions),
+                        difficulty=Difficulty(difficulty_label),
+                        question_type=QuestionType(qtype_label),
+                    )
+                    validation = validate_quiz(raw_quiz)
+                    if not validation.is_valid:
+                        st.error("Generated quiz failed validation: " + "; ".join(validation.issues))
+                    else:
+                        validated_quiz = Quiz(
+                            title=raw_quiz.title,
+                            topic=raw_quiz.topic,
+                            difficulty=raw_quiz.difficulty,
+                            questions=validation.valid_questions,
+                        )
+                        st.session_state["current_quiz"] = validated_quiz
+                        st.session_state["retrieved_context"] = ctx
+                        st.session_state["user_answers"] = {}
+                        st.session_state["quiz_submitted"] = False
+                        st.success(
+                            f"Generated {len(validated_quiz.questions)} validated question(s)."
+                        )
+                        if validation.rejected_count > 0:
+                            st.warning(f"Filtered out {validation.rejected_count} invalid question(s).")
+                except Exception as exc:
+                    st.error(f"Quiz generation failed: {exc}")
+
+        quiz: Quiz | None = st.session_state.get("current_quiz")
+        if quiz is not None:
+            st.markdown(f"### {quiz.title}")
+            st.caption(f"Topic: {quiz.topic} | Difficulty: {quiz.difficulty.value.title()}")
+
+            with st.form("quiz_form"):
+                answers: dict[str, str] = {}
+                for idx, q in enumerate(quiz.questions, start=1):
+                    st.markdown(f"**Q{idx}. {q.question}**")
+                    selected = st.radio(
+                        label=f"Select answer for Q{idx}",
+                        options=q.options,
+                        index=None,
+                        key=f"ans_{q.question_id}",
+                        label_visibility="collapsed",
+                    )
+                    if selected is not None:
+                        answers[q.question_id] = selected
+                    st.divider()
+
+                submitted = st.form_submit_button("Submit Quiz")
+                if submitted:
+                    st.session_state["user_answers"] = answers
+                    st.session_state["quiz_submitted"] = True
+                    st.success("Quiz submitted! Open **4. Results** in the sidebar to view your score and explanations.")
+
+            ctx = st.session_state.get("retrieved_context")
+            if ctx is not None:
+                with st.expander("Inspect Retrieved GraphRAG Context"):
+                    st.text(ctx.assembled_text)
+
     elif page == "4. Results":
         st.subheader("Scoring & Explanations")
-        st.info("Score calculation and grounded explanations will be wired in Step 8.")
+        quiz = st.session_state.get("current_quiz")
+        if quiz is None or not st.session_state.get("quiz_submitted"):
+            st.info("Generate and submit a quiz in **3. Quiz** to view your score and explanations.")
+        else:
+            report = score_quiz(quiz, st.session_state.get("user_answers", {}))
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Score", f"{report.score} / {report.total}")
+            m2.metric("Percentage", f"{report.percentage}%")
+            m3.metric("Topic", quiz.topic)
+            st.progress(report.percentage / 100.0)
+
+            st.divider()
+            for idx, res in enumerate(report.results, start=1):
+                status_icon = "✅" if res.is_correct else "❌"
+                with st.container(border=True):
+                    st.markdown(f"**{status_icon} Q{idx}. {res.question}**")
+                    st.write(f"- **Your answer:** {res.user_answer}")
+                    st.write(f"- **Correct answer:** {res.correct_answer}")
+                    st.info(f"**Explanation:** {res.explanation}")
+                    if res.source_entities:
+                        st.caption("Graph Entities: " + ", ".join(res.source_entities))
 
 
 if __name__ == "__main__":
