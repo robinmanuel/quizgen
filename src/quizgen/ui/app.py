@@ -5,6 +5,7 @@ from __future__ import annotations
 import streamlit as st
 
 from quizgen.config import get_settings
+from quizgen.ingestion import extract_from_bytes, preprocess_document
 
 
 def init_session_state() -> None:
@@ -61,7 +62,48 @@ def main() -> None:
 
     if page == "1. Upload & Index":
         st.subheader("Document Ingestion & Indexing")
-        st.info("Document upload, extraction, chunking, and ChromaDB indexing will be wired in Steps 3–4.")
+        uploaded_files = st.file_uploader(
+            "Upload PDF, DOCX, or TXT documents",
+            type=["pdf", "docx", "txt"],
+            accept_multiple_files=True,
+        )
+        col1, col2 = st.columns(2)
+        chunk_size = col1.number_input("Chunk size (chars)", min_value=200, max_value=3000, value=settings.default_chunk_size, step=100)
+        chunk_overlap = col2.number_input("Chunk overlap (chars)", min_value=0, max_value=500, value=settings.default_chunk_overlap, step=50)
+
+        if st.button("Extract & Preprocess Documents", disabled=not uploaded_files):
+            extracted_docs = []
+            all_chunks = []
+            for file in uploaded_files:
+                try:
+                    doc = extract_from_bytes(file.name, file.getvalue())
+                    chunks = preprocess_document(
+                        doc,
+                        chunk_size=int(chunk_size),
+                        chunk_overlap=int(chunk_overlap),
+                    )
+                    extracted_docs.append(doc)
+                    all_chunks.extend(chunks)
+                except Exception as exc:
+                    st.error(f"Failed to process `{file.name}`: {exc}")
+            st.session_state["extracted_docs"] = extracted_docs
+            st.session_state["chunks"] = all_chunks
+            if extracted_docs:
+                st.success(f"Extracted {len(extracted_docs)} document(s) into {len(all_chunks)} chunk(s).")
+
+        if st.session_state["extracted_docs"]:
+            st.markdown("#### Extracted Documents")
+            for doc in st.session_state["extracted_docs"]:
+                m = doc.metadata
+                st.write(
+                    f"- **{m.filename}** (`{m.file_type.upper()}`): "
+                    f"{m.page_count} page(s), {m.word_count} words, {m.char_count} chars"
+                )
+        if st.session_state["chunks"]:
+            with st.expander(f"Preview Chunks ({len(st.session_state['chunks'])})"):
+                for chunk in st.session_state["chunks"][:5]:
+                    st.markdown(f"**{chunk.chunk_id}** ({chunk.char_count} chars)")
+                    st.text(chunk.text[:300] + ("..." if len(chunk.text) > 300 else ""))
     elif page == "2. Knowledge Graph":
         st.subheader("Knowledge Graph Explorer")
         st.info("Entity/relationship extraction, NetworkX graph construction, and validation will be wired in Step 5.")
