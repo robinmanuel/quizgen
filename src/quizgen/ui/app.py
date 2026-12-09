@@ -5,6 +5,8 @@ from __future__ import annotations
 import streamlit as st
 
 from quizgen.config import get_settings
+from quizgen.gemini_client import GeminiClient
+from quizgen.indexing import VectorStore
 from quizgen.ingestion import extract_from_bytes, preprocess_document
 
 
@@ -104,6 +106,30 @@ def main() -> None:
                 for chunk in st.session_state["chunks"][:5]:
                     st.markdown(f"**{chunk.chunk_id}** ({chunk.char_count} chars)")
                     st.text(chunk.text[:300] + ("..." if len(chunk.text) > 300 else ""))
+
+            st.divider()
+            st.markdown("#### Vector Indexing (ChromaDB)")
+            vec_col1, vec_col2 = st.columns([2, 1])
+            if vec_col1.button("Index Chunks into ChromaDB"):
+                try:
+                    runtime_settings = get_settings(st.session_state.get("api_key"))
+                    client = GeminiClient(
+                        api_key=runtime_settings.gemini_api_key,
+                        model=runtime_settings.gemini_model,
+                        embedding_model=runtime_settings.gemini_embedding_model,
+                    )
+                    store = VectorStore(persist_dir=runtime_settings.chroma_persist_dir)
+                    indexed = store.index_chunks(st.session_state["chunks"], client)
+                    st.session_state["vector_indexed_count"] = store.count()
+                    st.success(f"Indexed {indexed} chunk(s). Total in ChromaDB: {store.count()}.")
+                except Exception as exc:
+                    st.error(f"Vector indexing failed: {exc}")
+
+            if vec_col2.button("Clear Vector Index"):
+                store = VectorStore(persist_dir=settings.chroma_persist_dir)
+                store.clear()
+                st.session_state["vector_indexed_count"] = 0
+                st.info("ChromaDB collection cleared.")
     elif page == "2. Knowledge Graph":
         st.subheader("Knowledge Graph Explorer")
         st.info("Entity/relationship extraction, NetworkX graph construction, and validation will be wired in Step 5.")
