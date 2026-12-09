@@ -6,6 +6,7 @@ import streamlit as st
 
 from quizgen.config import get_settings
 from quizgen.gemini_client import GeminiClient
+from quizgen.graph import KnowledgeGraphBuilder, extract_graph_from_chunks, validate_graph
 from quizgen.indexing import VectorStore
 from quizgen.ingestion import extract_from_bytes, preprocess_document
 
@@ -132,7 +133,56 @@ def main() -> None:
                 st.info("ChromaDB collection cleared.")
     elif page == "2. Knowledge Graph":
         st.subheader("Knowledge Graph Explorer")
-        st.info("Entity/relationship extraction, NetworkX graph construction, and validation will be wired in Step 5.")
+        chunks = st.session_state.get("chunks", [])
+        if st.button("Extract, Build & Validate Knowledge Graph", disabled=not chunks):
+            try:
+                runtime_settings = get_settings(st.session_state.get("api_key"))
+                client = GeminiClient(
+                    api_key=runtime_settings.gemini_api_key,
+                    model=runtime_settings.gemini_model,
+                    embedding_model=runtime_settings.gemini_embedding_model,
+                )
+                entities, relationships = extract_graph_from_chunks(chunks, client)
+                builder = KnowledgeGraphBuilder()
+                builder.build(entities, relationships)
+                report = validate_graph(builder.graph)
+                builder.save(runtime_settings.graph_persist_path)
+                st.session_state["graph_builder"] = builder
+                st.session_state["graph_report"] = report
+                st.success(
+                    f"Knowledge graph built: {report.node_count} nodes, "
+                    f"{report.edge_count} edges."
+                )
+            except Exception as exc:
+                st.error(f"Knowledge graph construction failed: {exc}")
+
+        builder = st.session_state.get("graph_builder")
+        if builder is None and settings.graph_persist_path.exists():
+            builder = KnowledgeGraphBuilder.load(settings.graph_persist_path)
+            st.session_state["graph_builder"] = builder
+            st.session_state["graph_report"] = validate_graph(builder.graph)
+
+        report = st.session_state.get("graph_report")
+        if report is not None and builder is not None:
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Entities (Nodes)", report.node_count)
+            m2.metric("Relationships (Edges)", report.edge_count)
+            m3.metric("Components", report.connected_components)
+            for warning in report.warnings:
+                st.warning(warning)
+
+            if builder.graph.number_of_edges() > 0:
+                st.markdown("#### Relationships")
+                edge_rows = [
+                    {
+                        "Source": u,
+                        "Relation": data.get("relation", "RELATED_TO"),
+                        "Target": v,
+                        "Weight": data.get("weight", 1.0),
+                    }
+                    for u, v, data in builder.graph.edges(data=True)
+                ]
+                st.dataframe(edge_rows, use_container_width=True)
     elif page == "3. Quiz":
         st.subheader("Quiz Generation & Interface")
         st.info("GraphRAG retrieval, Gemini quiz generation, and interactive quiz UI will be wired in Steps 6–8.")
